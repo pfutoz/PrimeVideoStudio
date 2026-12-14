@@ -14,6 +14,34 @@ export function normalizePrimeVideoUrl(rawUrl: string): string {
 }
 
 /**
+ * Prime Video / Amazon URL から作品識別子（ASIN / detail ID）を抽出します。
+ * /gp/video/detail/B0... と /dp/B0... や /gp/product/B0... のような URL 形式違いを同一作品として突合するために使用します。
+ */
+export function extractPrimeVideoId(rawUrl: string): string | undefined {
+  try {
+    const url = new URL(rawUrl);
+    const match = url.pathname.match(
+      /\/(?:gp\/video\/detail|gp\/video\/watch|detail|dp|gp\/product)\/([A-Z0-9]{8,20})/i
+    );
+    return match ? match[1].toUpperCase() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 作品タイトルの表記ゆれ（全角/半角・空白・字幕/吹替タグ・シーズン表記など）を吸収して比較用に正規化します。
+ */
+export function normalizeTitleForMatch(rawTitle: string): string {
+  return cleanPrimeVideoTitle(rawTitle)
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\s*(?:シーズン|season)\s*\d+\s*$/i, '')
+    .replace(/[\s\-‐‑–—―・:：!！?？「」『』()（）[\]【】]/g, '')
+    .trim();
+}
+
+/**
  * Cleans up Amazon Prime Video page titles by stripping site suffixes and noise.
  */
 export function cleanPrimeVideoTitle(rawTitle: string): string {

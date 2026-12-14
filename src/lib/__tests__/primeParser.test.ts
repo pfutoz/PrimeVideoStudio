@@ -3,11 +3,13 @@ import {
   cleanPrimeVideoTitle,
   extractPrimeEpisodesFromDom,
   extractPrimePageInfoFromDom,
+  extractPrimeVideoId,
   extractPrimeWatchHistoryFromDom,
   isPrimeLoginRequired,
   isPrimeVideoDetailUrl,
   isPrimeVideoListOrHistoryUrl,
   normalizePrimeVideoUrl,
+  normalizeTitleForMatch,
   parseEpisodeNumberFromText,
   parseSeasonNumberFromText,
 } from '../primeParser';
@@ -167,5 +169,20 @@ describe('primeParser', () => {
     );
     expect(info.isPrimeVideoPage).toBe(true);
     expect(info.title).toBe('フォールアウト');
+  });
+
+  it('extracts consistent Prime Video ASIN across different URL formats and normalizes titles', () => {
+    expect(extractPrimeVideoId('https://www.amazon.co.jp/gp/video/detail/B0CV555555')).toBe(
+      'B0CV555555'
+    );
+    expect(extractPrimeVideoId('https://www.amazon.co.jp/Fallout/dp/B0CV555555')).toBe(
+      'B0CV555555'
+    );
+    expect(extractPrimeVideoId('https://www.amazon.co.jp/gp/product/B0CV555555')).toBe(
+      'B0CV555555'
+    );
+    expect(normalizeTitleForMatch('葬送のフリーレン シーズン1（字幕版）')).toBe(
+      normalizeTitleForMatch('葬送のフリーレン')
+    );
   });
 });

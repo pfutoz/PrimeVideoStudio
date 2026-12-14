@@ -14,8 +14,10 @@ import {
 } from 'lucide-react';
 import { fetchAniListItemDetails, searchAniList } from '../../lib/anilist';
 import {
+  extractPrimeVideoId,
   isPrimeVideoListOrHistoryUrl,
   normalizePrimeVideoUrl,
+  normalizeTitleForMatch,
 } from '../../lib/primeParser';
 import { createItemFromPrimePage, createManualItem } from '../../lib/storage';
 import { fetchTvMazeItemDetails, searchTvMaze } from '../../lib/tvmaze';
@@ -56,7 +58,7 @@ export function AddSearchView({
   const [tabHistoryEntries, setTabHistoryEntries] = useState<
     Array<{ title: string; url: string }>
   >([]);
-  const [onlyUnregistered, setOnlyUnregistered] = useState(true);
+  const [onlyUnregistered, setOnlyUnregistered] = useState(false);
   const [scanningTab, setScanningTab] = useState(false);
   const [scanMessage, setScanMessage] = useState<string | null>(null);
 
@@ -179,14 +181,33 @@ export function AddSearchView({
     };
   }, [pendingQuickAdd, onClearPendingQuickAdd, detectActiveTabCandidates]);
 
-  const isAlreadyTracked = (url?: string, title?: string): TrackedItem | undefined => {
+  /**
+   * 候補作品が既にマイリスト登録済みかを判定します。
+   * URL一致・Prime Video ID（ASIN）一致・正規化タイトル一致のいずれかで突合します。
+   */
+  const isAlreadyTracked = (
+    url?: string,
+    title?: string,
+    originalTitle?: string
+  ): TrackedItem | undefined => {
     const normUrl = url ? normalizePrimeVideoUrl(url) : '';
-    const normTitle = title?.trim().toLowerCase() ?? '';
+    const targetAsin = url ? extractPrimeVideoId(url) : undefined;
+    const normTitle = title ? normalizeTitleForMatch(title) : '';
+    const normOrig = originalTitle ? normalizeTitleForMatch(originalTitle) : '';
+
     return items.find((i) => {
       if (normUrl && i.primeVideoUrl && normalizePrimeVideoUrl(i.primeVideoUrl) === normUrl) {
         return true;
       }
-      if (normTitle && i.title.trim().toLowerCase() === normTitle) {
+      if (targetAsin && i.primeVideoUrl && extractPrimeVideoId(i.primeVideoUrl) === targetAsin) {
+        return true;
+      }
+      const itemTitle = normalizeTitleForMatch(i.title);
+      const itemOrig = i.originalTitle ? normalizeTitleForMatch(i.originalTitle) : '';
+      if (normTitle && (itemTitle === normTitle || (itemOrig && itemOrig === normTitle))) {
+        return true;
+      }
+      if (normOrig && (itemTitle === normOrig || (itemOrig && itemOrig === normOrig))) {
         return true;
       }
       return false;
@@ -663,11 +684,12 @@ export function AddSearchView({
 
           <div className="space-y-2">
             {results.map((r) => {
-              const existing = items.find(
-                (i) =>
-                  (r.provider === 'anilist' && i.anilistId === r.externalId) ||
-                  (r.provider === 'tvmaze' && i.tvmazeId === r.externalId)
-              );
+              const existing =
+                items.find(
+                  (i) =>
+                    (r.provider === 'anilist' && i.anilistId === r.externalId) ||
+                    (r.provider === 'tvmaze' && i.tvmazeId === r.externalId)
+                ) ?? isAlreadyTracked(undefined, r.title, r.originalTitle);
               const isAdding = addingId === r.externalId;
 
               return (
