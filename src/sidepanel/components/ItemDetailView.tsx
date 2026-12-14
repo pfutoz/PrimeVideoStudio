@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  Eye,
   ExternalLink,
   Film,
   Plus,
@@ -23,18 +24,22 @@ import type { RuntimeMessage, TrackedItem, WatchStatus } from '../../types';
 interface ItemDetailViewProps {
   item: TrackedItem;
   hasApiKey: boolean;
+  crawling?: boolean;
   onBack: () => void;
   onUpdate: (item: TrackedItem) => Promise<void>;
   onDelete: (itemId: string) => Promise<void>;
+  onCrawlItem?: (itemId: string) => void;
   onNotify: (text: string, kind?: 'info' | 'error') => void;
 }
 
 export function ItemDetailView({
   item,
   hasApiKey,
+  crawling,
   onBack,
   onUpdate,
   onDelete,
+  onCrawlItem,
   onNotify,
 }: ItemDetailViewProps) {
   const [selectedSeasonNum, setSelectedSeasonNum] = useState<number>(
@@ -132,6 +137,18 @@ export function ItemDetailView({
         </button>
 
         <div className="flex items-center gap-1.5">
+          {item.primeVideoUrl && onCrawlItem && (
+            <button
+              type="button"
+              onClick={() => onCrawlItem(item.id)}
+              disabled={crawling}
+              title="ミニ画面で Prime Video ページを開き既読状態を取得"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-sky-950/90 hover:bg-sky-900 text-sky-200 border border-sky-700/60 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+            >
+              <Eye className="w-3 h-3" />
+              <span>既読取得</span>
+            </button>
+          )}
           {(item.source === 'anilist' ||
             item.source === 'tvmaze' ||
             (item.source === 'tmdb' && hasApiKey)) && (

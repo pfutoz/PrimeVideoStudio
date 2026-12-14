@@ -2,15 +2,32 @@ import {
   extractCurrentPlayingEpisodeNumber,
   extractPrimePageInfoFromDom,
   extractPrimeWatchHistoryFromDom,
+  isPrimeLoginRequired,
   isPrimeVideoDetailUrl,
 } from '../lib/primeParser';
-import type { PrimePageInfo, RuntimeMessage } from '../types';
+import { CRAWL_STATE_KEY } from '../lib/storage';
+import type { CrawlState, PrimePageInfo, RuntimeMessage } from '../types';
+import { renderCrawlOverlay } from './crawlOverlay';
 
 const WIDGET_HOST_ID = 'prime-video-studio-floating-host';
 const TOAST_HOST_ID = 'prime-video-studio-toast-host';
 
+/** このタブが既読クロール用のミニ画面タブであるかどうかのフラグ（true時は通常のPVSボタンや視聴記録を抑制） */
+let isDedicatedCrawlTab = false;
+
+/** 現在のページが Prime Video の作品詳細または再生プレイヤー表示中かを判定 */
 function isActualPrimeVideoDom(): boolean {
   const href = window.location.href;
+  // ストアフロント等からオーバーレイ再生プレイヤーを開いている場合も検出対象にする
+  const hasWebPlayer = Boolean(
+    document.querySelector('#dv-web-player video') ||
+      document.querySelector('.atvwebplayersdk-title-text') ||
+      document.querySelector('.webPlayerUIContainer video')
+  );
+  if (hasWebPlayer) {
+    return true;
+  }
+
   if (href.includes('primevideo.com') || href.includes('/gp/video/')) {
     return isPrimeVideoDetailUrl(href);
   }
@@ -76,7 +93,7 @@ function showAutoRegisterToast(title: string): void {
 }
 
 async function renderWidget(): Promise<void> {
-  if (!isActualPrimeVideoDom()) {
+  if (isDedicatedCrawlTab || !isActualPrimeVideoDom()) {
     removeWidget();
     return;
   }
@@ -180,7 +197,7 @@ async function renderWidget(): Promise<void> {
 
 // Track active video playback every 10 seconds to record watch history & auto-register favorites
 async function pollVideoPlayback(): Promise<void> {
-  if (!isActualPrimeVideoDom()) return;
+  if (isDedicatedCrawlTab || !isActualPrimeVideoDom()) return;
 
   const videos = Array.from(document.querySelectorAll('video'));
   const playingVideo = videos.find((v) => !v.paused && !v.ended && v.readyState >= 2 && v.currentTime > 1);
@@ -210,7 +227,7 @@ async function pollVideoPlayback(): Promise<void> {
 
 // Record a lightweight visit (0 seconds) on detail pages so user can also pick recently viewed items
 async function recordPageVisit(): Promise<void> {
-  if (!isActualPrimeVideoDom()) return;
+  if (isDedicatedCrawlTab || !isActualPrimeVideoDom()) return;
   const pageInfo = extractPrimePageInfoFromDom(document, window.location.href);
   if (!pageInfo.isPrimeVideoPage || !pageInfo.title) return;
   try {
@@ -224,52 +241,162 @@ async function recordPageVisit(): Promise<void> {
   }
 }
 
-// Listen for requests from the Side Panel
-chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResponse) => {
-  if (message.type === 'GET_ACTIVE_PRIME_PAGE') {
-    if (!isActualPrimeVideoDom()) {
-      sendResponse({
-        isPrimeVideoPage: false,
-        title: '',
-        url: window.location.href,
-        detectedAt: new Date().toISOString(),
-      });
-    } else {
-      sendResponse(extractPrimePageInfoFromDom(document, window.location.href));
+/**
+ * Prime Video ページのエピソードDOMが遅延描画されるのを最大4秒待機し、
+ * タイトル・エピソード一覧・既読状態・ログイン要否を抽出して返します。
+ */
+async function waitForCrawlDomAndExtract(): Promise<PrimePageInfo> {
+  const deadline = Date.now() + 4000;
+  let info = extractPrimePageInfoFromDom(document, window.location.href);
+
+  while (Date.now() < deadline) {
+    // ログイン画面へ飛ばされている場合は待機せず即座に返す
+    if (isPrimeLoginRequired(document, window.location.href)) {
+      return extractPrimePageInfoFromDom(document, window.location.href);
     }
-    return true;
+    if (info.episodes && info.episodes.length > 0) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    info = extractPrimePageInfoFromDom(document, window.location.href);
+  }
+  return info;
+}
+
+/**
+ * ページ読み込み直後に Background へ問い合わせ、このタブがクロール専用ミニ画面であれば
+ * 進捗オーバーレイを即座に表示して通常のフローティングボタンを非表示にします。
+ */
+async function detectIfCrawlTab(): Promise<void> {
+  try {
+    const res = (await chrome.runtime.sendMessage({
+      type: 'IS_CRAWL_TAB',
+    } satisfies RuntimeMessage)) as { isCrawlTab?: boolean; state?: CrawlState } | undefined;
+    if (res?.isCrawlTab) {
+      isDedicatedCrawlTab = true;
+      removeWidget();
+      if (res.state) {
+        renderCrawlOverlay(res.state);
+      }
+    }
+  } catch {
+    // 拡張機能リロード直後の接続エラーは無視
+  }
+}
+
+/**
+ * Amazon の視聴履歴ページ（無限スクロール）を段階的にスクロールし、
+ * スピナーで遅延読み込みされる過去の視聴履歴をまとめて DOM に展開してから抽出します。
+ */
+async function collectPrimeHistoryWithAutoScroll(
+  maxSteps: number = 8
+): Promise<Array<{ title: string; url: string }>> {
+  const originalY = window.scrollY;
+  let lastCount = extractPrimeWatchHistoryFromDom(document, window.location.origin).length;
+  let stagnantSteps = 0;
+
+  for (let step = 0; step < maxSteps; step += 1) {
+    window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'auto' });
+    // Amazon の無限スクロール読み込み完了を待機
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+
+    const currentCount = extractPrimeWatchHistoryFromDom(document, window.location.origin).length;
+    if (currentCount <= lastCount) {
+      stagnantSteps += 1;
+      // 2回連続で件数が増えなければ末尾に到達したとみなして終了
+      if (stagnantSteps >= 2) break;
+    } else {
+      stagnantSteps = 0;
+      lastCount = currentCount;
+    }
   }
 
-  if (message.type === 'GET_PRIME_HISTORY_FROM_TAB') {
-    const entries = extractPrimeWatchHistoryFromDom(document, window.location.origin);
-    sendResponse({ entries });
-    return true;
-  }
+  const allEntries = extractPrimeWatchHistoryFromDom(document, window.location.origin);
+  window.scrollTo({ top: originalY, behavior: 'auto' });
+  return allEntries;
+}
 
-  return false;
-});
+// 既存タブへのオンデマンド注入（chrome.scripting.executeScript）で二重初期化されないようガード
+const pvsWindow = window as unknown as { __pvsContentInitialized?: boolean };
+if (!pvsWindow.__pvsContentInitialized) {
+  pvsWindow.__pvsContentInitialized = true;
 
-// Initial render + route change detection + playback watcher
-let lastHref = window.location.href;
-void renderWidget();
-setTimeout(() => void recordPageVisit(), 1500);
+  // Side Panel およびバックグラウンドクロールエンジンからのメッセージを受信
+  chrome.runtime.onMessage.addListener((message: RuntimeMessage, _sender, sendResponse) => {
+    if (message.type === 'CRAWL_SCAN_PAGE') {
+      isDedicatedCrawlTab = true;
+      removeWidget();
+      renderCrawlOverlay(message.crawlState);
+      void waitForCrawlDomAndExtract().then((pageInfo) => {
+        sendResponse(pageInfo);
+      });
+      return true;
+    }
 
-setInterval(() => {
-  if (window.location.href !== lastHref) {
-    lastHref = window.location.href;
-    setTimeout(() => {
+    if (message.type === 'GET_ACTIVE_PRIME_PAGE') {
+      if (!isActualPrimeVideoDom()) {
+        sendResponse({
+          isPrimeVideoPage: false,
+          title: '',
+          url: window.location.href,
+          detectedAt: new Date().toISOString(),
+        });
+      } else {
+        sendResponse(extractPrimePageInfoFromDom(document, window.location.href));
+      }
+      return true;
+    }
+
+    if (message.type === 'GET_PRIME_HISTORY_FROM_TAB') {
+      if (message.autoScroll) {
+        void collectPrimeHistoryWithAutoScroll(message.maxScrollSteps ?? 8).then((entries) => {
+          sendResponse({ entries });
+        });
+      } else {
+        const entries = extractPrimeWatchHistoryFromDom(document, window.location.origin);
+        sendResponse({ entries });
+      }
+      return true;
+    }
+
+    return false;
+  });
+
+  // 初期描画 + ルート変更監視 + 再生進捗ポーリング
+  let lastHref = window.location.href;
+  void detectIfCrawlTab().then(() => {
+    if (!isDedicatedCrawlTab) {
       void renderWidget();
-      void recordPageVisit();
-    }, 1000);
-  }
-}, 1500);
+      setTimeout(() => void recordPageVisit(), 1500);
+    }
+  });
 
-setInterval(() => {
-  void pollVideoPlayback();
-}, 10000);
+  setInterval(() => {
+    if (window.location.href !== lastHref) {
+      lastHref = window.location.href;
+      if (!isDedicatedCrawlTab) {
+        setTimeout(() => {
+          void renderWidget();
+          void recordPageVisit();
+        }, 1000);
+      }
+    }
+  }, 1500);
 
-chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName === 'local' && changes.primeVideoStudioData) {
-    void renderWidget();
-  }
-});
+  setInterval(() => {
+    void pollVideoPlayback();
+  }, 10000);
+
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'local') return;
+    if (changes.primeVideoStudioData && !isDedicatedCrawlTab) {
+      void renderWidget();
+    }
+    if (changes[CRAWL_STATE_KEY] && isDedicatedCrawlTab) {
+      const nextState = changes[CRAWL_STATE_KEY].newValue as CrawlState | undefined;
+      if (nextState) {
+        renderCrawlOverlay(nextState);
+      }
+    }
+  });
+}

@@ -2,8 +2,7 @@ import { fetchAniListItemDetails } from '../lib/anilist';
 import {
   getTotalBadgeCount,
   getUnwatchedReleasedCount,
-  mergeSeasonsPreservingWatched,
-  recalculateStatus,
+  mergePrimeCrawlResult,
   toggleEpisodeWatched,
 } from '../lib/episodes';
 import { normalizePrimeVideoUrl } from '../lib/primeParser';
@@ -18,9 +17,21 @@ import {
 import { fetchTmdbItemDetails } from '../lib/tmdb';
 import { fetchTvMazeItemDetails } from '../lib/tvmaze';
 import type { RuntimeMessage, TrackedItem } from '../types';
+import {
+  cancelPrimeCrawl,
+  focusCrawlWindow,
+  getCrawlState,
+  isCrawlTab,
+  resetCrawlState,
+  startPrimeCrawl,
+} from './crawler';
 
+/** 外部API（AniList / TVMaze / TMDB）の定期新着チェック用アラーム名 */
 const SYNC_ALARM_NAME = 'pvs-auto-sync';
+/** Prime Video お気に入り作品の定期既読クロール用アラーム名 */
+const CRAWL_ALARM_NAME = 'pvs-auto-crawl';
 
+/** 登録作品一覧から未視聴公開済み話数を集計し、ツールバーアイコンのバッジを更新します */
 async function updateBadgeFromItems(items: TrackedItem[]): Promise<void> {
   const count = getTotalBadgeCount(items);
   await chrome.action.setBadgeText({
@@ -30,12 +41,19 @@ async function updateBadgeFromItems(items: TrackedItem[]): Promise<void> {
   await chrome.action.setBadgeTextColor({ color: '#FFFFFF' });
 }
 
+/** ユーザー設定に応じて定期新着チェック＆定期既読クロールのアラームを再スケジュールします */
 async function scheduleSyncAlarm(): Promise<void> {
   const store = await loadStorage();
   await chrome.alarms.clear(SYNC_ALARM_NAME);
   if (store.settings.autoSyncEnabled) {
     const periodInMinutes = Math.max(30, store.settings.syncIntervalHours * 60);
     await chrome.alarms.create(SYNC_ALARM_NAME, { periodInMinutes });
+  }
+
+  await chrome.alarms.clear(CRAWL_ALARM_NAME);
+  if (store.settings.autoCrawlWatchedEnabled) {
+    const crawlPeriod = Math.max(60, store.settings.crawlIntervalHours * 60);
+    await chrome.alarms.create(CRAWL_ALARM_NAME, { periodInMinutes: crawlPeriod });
   }
 }
 
@@ -160,12 +178,18 @@ chrome.runtime.onStartup.addListener(async () => {
   await scheduleSyncAlarm();
 });
 
+// 定期アラーム発火時のハンドラ（外部API新着チェック / 既読クロール）
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === SYNC_ALARM_NAME) {
     await syncAllItems();
   }
+  if (alarm.name === CRAWL_ALARM_NAME) {
+    // 定期実行時は作業を邪魔しないよう非フォーカスでミニ画面を開く
+    await startPrimeCrawl({ focusWindow: false }, updateBadgeFromItems);
+  }
 });
 
+// ストレージ更新時にバッジ件数とアラーム設定を最新化
 chrome.storage.onChanged.addListener(async (changes, areaName) => {
   if (areaName !== 'local' || !changes.primeVideoStudioData) return;
   const store = await loadStorage();
@@ -173,6 +197,7 @@ chrome.storage.onChanged.addListener(async (changes, areaName) => {
   await scheduleSyncAlarm();
 });
 
+// Side Panel / Content Script からの各種ランタイムメッセージを処理
 chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendResponse) => {
   (async () => {
     switch (message.type) {
@@ -184,6 +209,41 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
       case 'SYNC_ITEM': {
         const result = await syncSingleItem(message.itemId);
         sendResponse(result);
+        break;
+      }
+      case 'START_PRIME_CRAWL': {
+        void startPrimeCrawl(
+          { itemId: message.itemId, focusWindow: message.focusWindow ?? true },
+          updateBadgeFromItems
+        );
+        const state = await getCrawlState();
+        sendResponse({ ok: true, state });
+        break;
+      }
+      case 'CANCEL_CRAWL': {
+        const state = await cancelPrimeCrawl();
+        sendResponse({ ok: true, state });
+        break;
+      }
+      case 'GET_CRAWL_STATE': {
+        const state = await getCrawlState();
+        sendResponse({ ok: true, state });
+        break;
+      }
+      case 'CLEAR_CRAWL_STATE': {
+        await resetCrawlState();
+        sendResponse({ ok: true });
+        break;
+      }
+      case 'FOCUS_CRAWL_WINDOW': {
+        const ok = await focusCrawlWindow();
+        sendResponse({ ok });
+        break;
+      }
+      case 'IS_CRAWL_TAB': {
+        const crawlTab = isCrawlTab(sender.tab?.id);
+        const state = crawlTab ? await getCrawlState() : undefined;
+        sendResponse({ isCrawlTab: crawlTab, state });
         break;
       }
       case 'OPEN_SIDEPANEL': {
@@ -246,31 +306,14 @@ chrome.runtime.onMessage.addListener((message: RuntimeMessage, sender, sendRespo
           let nextItem = existing;
           let changed = false;
 
-          if (
-            (existing.source === 'prime' || existing.source === 'manual') &&
-            pageInfo.episodes &&
-            pageInfo.episodes.length > 0
-          ) {
-            const incoming = [
-              {
-                seasonNumber: 1,
-                name: existing.seasons[0]?.name || 'シーズン 1',
-                episodes: pageInfo.episodes.map((e) => ({
-                  id: `${existing.id}-s1-e${e.episodeNumber}`,
-                  seasonNumber: 1,
-                  episodeNumber: e.episodeNumber,
-                  name: e.name || `第${e.episodeNumber}話`,
-                  watched: false,
-                })),
-              },
-            ];
-            const currentCount = existing.seasons[0]?.episodes.length ?? 0;
-            if (pageInfo.episodes.length > currentCount) {
-              nextItem = recalculateStatus({
-                ...nextItem,
-                seasons: mergeSeasonsPreservingWatched(nextItem.seasons, incoming),
-                lastSyncedAt: new Date().toISOString(),
-              });
+          if (pageInfo.episodes && pageInfo.episodes.length > 0) {
+            const merged = mergePrimeCrawlResult(nextItem, {
+              episodes: pageInfo.episodes,
+              movieWatched: pageInfo.movieWatched,
+              posterUrl: pageInfo.posterUrl,
+            });
+            if (merged.changed) {
+              nextItem = merged.item;
               changed = true;
             }
           }

@@ -1,6 +1,6 @@
 {
   "name": "prime-video-studio",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Chrome extension to track new Prime Video releases and manage watched episodes.",

@@ -5,6 +5,7 @@ import {
   getUnwatchedReleasedCount,
   markEpisodesUpTo,
   markSeasonWatched,
+  mergePrimeCrawlResult,
   mergeSeasonsPreservingWatched,
   toggleEpisodeWatched,
 } from '../episodes';
@@ -118,5 +119,46 @@ describe('episodes logic', () => {
     expect(merged[0].episodes[0].name).toBe('第1話 改');
     expect(merged[0].episodes[1].watched).toBe(false);
     expect(merged[0].episodes[2].watched).toBe(false);
+  });
+
+  it('merges crawled Prime Video watched statuses and newly discovered episodes', () => {
+    const item = makeSampleTv();
+    const res = mergePrimeCrawlResult(
+      item,
+      {
+        episodes: [
+          { episodeNumber: 1, name: '第1話', watched: true },
+          { episodeNumber: 2, name: '第2話 タイトル更新', watched: true },
+          { episodeNumber: 5, name: '第5話 新着', watched: false },
+        ],
+      },
+      '2026-12-14T12:00:00.000Z'
+    );
+
+    expect(res.changed).toBe(true);
+    expect(res.discoveredEpisodes).toBe(3);
+    expect(res.newlyMarkedWatched).toBe(1);
+    const eps = res.item.seasons[0].episodes;
+    expect(eps.find((e) => e.episodeNumber === 2)?.watched).toBe(true);
+    expect(eps.find((e) => e.episodeNumber === 2)?.watchedAt).toBe('2026-12-14T12:00:00.000Z');
+    expect(eps.find((e) => e.episodeNumber === 5)?.name).toBe('第5話 新着');
+  });
+
+  it('merges crawled movieWatched state for movies', () => {
+    const movie: TrackedItem = {
+      id: 'movie-1',
+      source: 'prime',
+      mediaType: 'movie',
+      title: 'テスト映画',
+      status: 'plan_to_watch',
+      seasons: [],
+      movieWatched: false,
+      addedAt: '2026-12-01T00:00:00.000Z',
+    };
+    const res = mergePrimeCrawlResult(movie, { movieWatched: true }, '2026-12-14T12:00:00.000Z');
+    expect(res.changed).toBe(true);
+    expect(res.newlyMarkedWatched).toBe(1);
+    expect(res.item.movieWatched).toBe(true);
+    expect(res.item.status).toBe('completed');
   });
 });

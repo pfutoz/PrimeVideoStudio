@@ -1,17 +1,22 @@
 import { useEffect, useState, useCallback } from 'react';
-import { Bell, Film, PlusCircle, Settings, RefreshCw, Tv } from 'lucide-react';
+import { Bell, Eye, Film, PlusCircle, Settings, RefreshCw, Tv } from 'lucide-react';
 import { getTotalBadgeCount } from '../lib/episodes';
 import {
+  CRAWL_STATE_KEY,
   DEFAULT_SETTINGS,
+  INITIAL_CRAWL_STATE,
   clearWatchHistory,
   deleteItem,
+  importSnapshotMerged,
   loadStorage,
   saveSettings,
   setPendingQuickAdd,
   upsertItem,
 } from '../lib/storage';
+import type { SyncSnapshot } from '../lib/sync/types';
 import type {
   AppSettings,
+  CrawlState,
   PrimePageInfo,
   RuntimeMessage,
   TrackedItem,
@@ -22,6 +27,7 @@ import { LibraryView } from './components/LibraryView';
 import { ItemDetailView } from './components/ItemDetailView';
 import { AddSearchView } from './components/AddSearchView';
 import { SettingsView } from './components/SettingsView';
+import { CrawlProgressBanner } from './components/CrawlProgressBanner';
 
 type TabKey = 'updates' | 'library' | 'add' | 'settings';
 
@@ -30,10 +36,14 @@ export default function App() {
   const [items, setItems] = useState<TrackedItem[]>([]);
   const [watchHistory, setWatchHistory] = useState<WatchHistoryEntry[]>([]);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [deviceId, setDeviceId] = useState<string>('');
+  const [spaceId, setSpaceId] = useState<string | undefined>();
+  const [deletedItems, setDeletedItems] = useState<Record<string, string>>({});
   const [lastSyncAt, setLastSyncAt] = useState<string | undefined>();
   const [selectedItemId, setSelectedItemId] = useState<string | null>(null);
   const [pendingQuickAdd, setPendingQuickAddState] = useState<PrimePageInfo | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [crawlState, setCrawlState] = useState<CrawlState>(INITIAL_CRAWL_STATE);
   const [toast, setToast] = useState<{ text: string; kind: 'info' | 'error' } | null>(null);
 
   const showToast = useCallback((text: string, kind: 'info' | 'error' = 'info') => {
@@ -48,6 +58,9 @@ export default function App() {
     setItems(store.items);
     setWatchHistory(store.watchHistory);
     setSettings(store.settings);
+    setDeviceId(store.deviceId);
+    setSpaceId(store.syncMeta?.spaceId);
+    setDeletedItems(store.deletedItems ?? {});
     setLastSyncAt(store.lastGlobalSyncAt);
     if (store.pendingQuickAdd) {
       setPendingQuickAddState(store.pendingQuickAdd);
@@ -57,20 +70,89 @@ export default function App() {
     }
   }, []);
 
+  // Background から現在のクロール進捗状態を取得（Service Worker 再起動後の自動復旧も兼ねる）
+  const refreshCrawlState = useCallback(async () => {
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'GET_CRAWL_STATE',
+      } satisfies RuntimeMessage)) as { ok: boolean; state?: CrawlState };
+      if (res?.state) {
+        setCrawlState(res.state);
+      }
+    } catch {
+      // 拡張機能再読み込み中などの一時エラーは無視
+    }
+  }, []);
+
   useEffect(() => {
     void refreshFromStorage();
+    void refreshCrawlState();
 
+    // メインデータおよびクロール進捗ストレージの変更をリアルタイム購読
     const listener = (
       changes: Record<string, chrome.storage.StorageChange>,
       areaName: string
     ) => {
-      if (areaName === 'local' && changes.primeVideoStudioData) {
+      if (areaName !== 'local') return;
+      if (changes.primeVideoStudioData) {
         void refreshFromStorage();
+      }
+      if (changes[CRAWL_STATE_KEY]) {
+        const next = changes[CRAWL_STATE_KEY].newValue as CrawlState | undefined;
+        if (next) setCrawlState(next);
       }
     };
     chrome.storage.onChanged.addListener(listener);
     return () => chrome.storage.onChanged.removeListener(listener);
-  }, [refreshFromStorage]);
+  }, [refreshFromStorage, refreshCrawlState]);
+
+  /** 既読クロールを開始する（既に実行中の場合はクロール中のミニ画面を前面表示） */
+  const handleStartCrawl = async (itemId?: string) => {
+    if (crawlState.status === 'running') {
+      await chrome.runtime.sendMessage({ type: 'FOCUS_CRAWL_WINDOW' } satisfies RuntimeMessage);
+      return;
+    }
+    try {
+      const res = (await chrome.runtime.sendMessage({
+        type: 'START_PRIME_CRAWL',
+        itemId,
+        focusWindow: true,
+      } satisfies RuntimeMessage)) as { ok: boolean; state?: CrawlState };
+      if (res?.state) {
+        setCrawlState(res.state);
+      }
+    } catch {
+      showToast('既読クロールの開始に失敗しました', 'error');
+    }
+  };
+
+  /** 実行中の既読クロールを中断する */
+  const handleCancelCrawl = async () => {
+    try {
+      await chrome.runtime.sendMessage({ type: 'CANCEL_CRAWL' } satisfies RuntimeMessage);
+    } catch {
+      // 無視
+    }
+  };
+
+  /** ミニ画面ウィンドウを前面にフォーカスする */
+  const handleFocusCrawlWindow = async () => {
+    try {
+      await chrome.runtime.sendMessage({ type: 'FOCUS_CRAWL_WINDOW' } satisfies RuntimeMessage);
+    } catch {
+      // 無視
+    }
+  };
+
+  /** 完了・中断後の進捗バナーを閉じて待機状態に戻す */
+  const handleDismissCrawlBanner = async () => {
+    setCrawlState(INITIAL_CRAWL_STATE);
+    try {
+      await chrome.runtime.sendMessage({ type: 'CLEAR_CRAWL_STATE' } satisfies RuntimeMessage);
+    } catch {
+      // Ignore
+    }
+  };
 
   const handleSyncAll = async () => {
     setSyncing(true);
@@ -120,6 +202,11 @@ export default function App() {
     : null;
 
   const totalUnwatched = getTotalBadgeCount(items);
+  // 拡張機能の現在バージョン（Chrome 側で最新版が読み込まれているかの確認用）
+  const extensionVersion =
+    typeof chrome !== 'undefined' && chrome.runtime?.getManifest
+      ? chrome.runtime.getManifest().version
+      : '1.2.0';
 
   return (
     <div className="flex flex-col h-screen bg-[#090e1a] text-slate-100 select-none">
@@ -130,9 +217,17 @@ export default function App() {
             <Tv className="w-4 h-4 text-white" />
           </div>
           <div>
-            <h1 className="text-sm font-bold tracking-tight text-white leading-tight">
-              Prime Video Studio
-            </h1>
+            <div className="flex items-center gap-1.5">
+              <h1 className="text-sm font-bold tracking-tight text-white leading-tight">
+                Prime Video Studio
+              </h1>
+              <span
+                className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700/80 text-[10px] font-mono text-sky-300 leading-none"
+                title={`拡張機能バージョン v${extensionVersion}`}
+              >
+                v{extensionVersion}
+              </span>
+            </div>
             <p className="text-[10px] text-slate-400 leading-tight">
               {lastSyncAt
                 ? `最終同期: ${new Date(lastSyncAt).toLocaleString('ja-JP', {
@@ -146,17 +241,37 @@ export default function App() {
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleSyncAll}
-          disabled={syncing}
-          title="AniList / TVMaze から最新エピソード情報を同期"
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700/80 disabled:opacity-50 transition cursor-pointer"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-          <span>{syncing ? '同期中' : '更新'}</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void handleStartCrawl()}
+            title="ミニ画面を開いてお気に入り作品の既読情報を自動クロール"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-sky-950/90 hover:bg-sky-900 text-sky-200 border border-sky-700/60 transition cursor-pointer"
+          >
+            <Eye className={`w-3.5 h-3.5 ${crawlState.status === 'running' ? 'animate-pulse text-sky-400' : ''}`} />
+            <span>{crawlState.status === 'running' ? 'クロール中' : '既読取得'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleSyncAll}
+            disabled={syncing}
+            title="AniList / TVMaze から最新エピソード情報を同期"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700/80 disabled:opacity-50 transition cursor-pointer"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            <span>{syncing ? '同期中' : '更新'}</span>
+          </button>
+        </div>
       </header>
+
+      {/* Live Crawl Progress Banner */}
+      <CrawlProgressBanner
+        state={crawlState}
+        onCancel={() => void handleCancelCrawl()}
+        onFocusWindow={() => void handleFocusCrawlWindow()}
+        onDismiss={() => void handleDismissCrawlBanner()}
+      />
 
       {/* Toast Notification */}
       {toast && (
@@ -177,9 +292,11 @@ export default function App() {
           <ItemDetailView
             item={selectedItem}
             hasApiKey={Boolean(settings.tmdbApiKey.trim())}
+            crawling={crawlState.status === 'running'}
             onBack={() => setSelectedItemId(null)}
             onUpdate={handleUpdateItem}
             onDelete={handleDeleteItem}
+            onCrawlItem={(id) => void handleStartCrawl(id)}
             onNotify={showToast}
           />
         ) : activeTab === 'updates' ? (
@@ -218,13 +335,16 @@ export default function App() {
           <SettingsView
             settings={settings}
             items={items}
+            deviceId={deviceId}
+            spaceId={spaceId}
+            deletedItems={deletedItems}
             onSaveSettings={handleSaveSettings}
-            onImportItems={async (imported) => {
-              for (const item of imported) {
-                await upsertItem(item);
-              }
+            onImportSnapshot={async (snapshot: SyncSnapshot) => {
+              const result = await importSnapshotMerged(snapshot);
               await refreshFromStorage();
-              showToast(`${imported.length} 件の作品をインポートしました`);
+              showToast(
+                `同期マージ完了（追加 ${result.addedFromRemote}件 / 更新 ${result.updatedFromRemote}件）`
+              );
             }}
           />
         )}

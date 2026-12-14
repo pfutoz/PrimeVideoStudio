@@ -1,4 +1,4 @@
-import type { PrimePageInfo } from '../types';
+import type { PrimeDetectedEpisode, PrimePageInfo } from '../types';
 
 /**
  * Normalizes a Prime Video URL by removing tracking query params while keeping the canonical detail path.
@@ -30,7 +30,7 @@ export function cleanPrimeVideoTitle(rawTitle: string): string {
 }
 
 /**
- * Checks whether a URL looks like a Prime Video title/detail page.
+ * URL が Prime Video の作品詳細・再生ページかどうかを判定します。
  */
 export function isPrimeVideoDetailUrl(rawUrl: string): boolean {
   try {
@@ -38,14 +38,46 @@ export function isPrimeVideoDetailUrl(rawUrl: string): boolean {
     const host = url.hostname.toLowerCase();
     const path = url.pathname;
     if (host.includes('primevideo.com')) {
-      return path.includes('/detail/') || path.includes('/region/');
+      return (
+        path.includes('/detail/') ||
+        path.includes('/watch/') ||
+        path.includes('/region/fe/detail/')
+      );
     }
     if (host.includes('amazon.co.jp')) {
       return (
         path.includes('/gp/video/detail/') ||
+        path.includes('/gp/video/watch/') ||
         path.includes('/gp/video/offers') ||
-        /^\/dp\/[A-Z0-9]{10}/i.test(path) ||
-        /\/dp\/[A-Z0-9]{10}/i.test(path)
+        /\/dp\/[A-Z0-9]{10}/i.test(path) ||
+        /\/gp\/product\/[A-Z0-9]{10}/i.test(path)
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * URL が Prime Video の視聴履歴・マイアイテム・一覧系ページかどうかを判定します。
+ */
+export function isPrimeVideoListOrHistoryUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    const host = url.hostname.toLowerCase();
+    const path = url.pathname.toLowerCase();
+    if (host.includes('primevideo.com')) {
+      return !isPrimeVideoDetailUrl(rawUrl);
+    }
+    if (host.includes('amazon.co.jp')) {
+      return (
+        path.includes('/gp/video/settings/watch-history') ||
+        path.includes('/gp/video/mystuff') ||
+        path.includes('/gp/video/storefront') ||
+        path.includes('/gp/video/search') ||
+        path.includes('/gp/video/watchlist') ||
+        path.includes('/gp/video/library')
       );
     }
     return false;
@@ -77,11 +109,126 @@ export function parseEpisodeNumberFromText(text: string): number | undefined {
 }
 
 /**
- * Extracts visible episodes from a Prime Video detail page DOM.
+ * "S2 E3 - タイトル" や "シーズン2 エピソード3" などの文字列からシーズン番号を抽出します。
  */
-export function extractPrimeEpisodesFromDom(
-  doc: Document
-): Array<{ episodeNumber: number; name: string }> {
+export function parseSeasonNumberFromText(text: string): number | undefined {
+  const patterns = [/S(\d+)\s*E\d+/i, /シーズン\s*(\d+)/i, /Season\s*(\d+)/i];
+  for (const re of patterns) {
+    const m = text.match(re);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isFinite(n) && n > 0 && n <= 100) return n;
+    }
+  }
+  return undefined;
+}
+
+/** 再生プログレスバーがこの割合（%）以上なら視聴済み（既読）とみなすしきい値 */
+const WATCHED_PERCENT_THRESHOLD = 85;
+/** ボタン・ラベル等のテキストから視聴済みを示す表現を判定する正規表現 */
+const WATCHED_TEXT_REGEX = /(視聴済|もう一度観る|もう一度再生|watch again|\bwatched\b)/i;
+
+/**
+ * エピソードカード等のコンテナ要素内から再生進捗率（0〜100%）を読み取ります。
+ * Prime Video の DOM 構造バリエーションに耐えられるよう、3段階でフォールバック探索します。
+ */
+function extractProgressPercentFromElement(container: Element): number | undefined {
+  // 1. HTML標準の <progress value="..." max="..."> 要素
+  const progressEl = container.querySelector('progress');
+  if (progressEl) {
+    const val = Number(progressEl.getAttribute('value'));
+    const max = Number(progressEl.getAttribute('max') || '100');
+    if (Number.isFinite(val) && Number.isFinite(max) && max > 0) {
+      const pct = max <= 1 ? val * 100 : (val / max) * 100;
+      return Math.max(0, Math.min(100, Math.round(pct)));
+    }
+  }
+
+  // 2. WAI-ARIA の [role="progressbar"] 要素
+  const ariaBar = container.querySelector('[role="progressbar"]');
+  if (ariaBar) {
+    const now = Number(ariaBar.getAttribute('aria-valuenow'));
+    const max = Number(ariaBar.getAttribute('aria-valuemax') || '100');
+    if (Number.isFinite(now) && Number.isFinite(max) && max > 0) {
+      const pct = max <= 1 ? now * 100 : (now / max) * 100;
+      return Math.max(0, Math.min(100, Math.round(pct)));
+    }
+  }
+
+  // 3. プログレスバーのインライン style="width: XX%"（誤検知防止のためクラス名や属性も確認）
+  const barCandidates = container.querySelectorAll<HTMLElement>(
+    '[data-automation-id*="progress"], [class*="progress"], [class*="Progress"], [style*="width"]'
+  );
+  for (const el of Array.from(barCandidates)) {
+    const styleAttr = el.getAttribute('style') || '';
+    const match = styleAttr.match(/width\s*:\s*([0-9]+(?:\.[0-9]+)?)%/i);
+    if (match) {
+      const pct = Number(match[1]);
+      if (Number.isFinite(pct) && pct >= 0 && pct <= 100) {
+        const cls = (el.getAttribute('class') || '').toLowerCase();
+        const aid = (el.getAttribute('data-automation-id') || '').toLowerCase();
+        const role = (el.getAttribute('role') || '').toLowerCase();
+        if (
+          cls.includes('progress') ||
+          aid.includes('progress') ||
+          role === 'progressbar' ||
+          el.parentElement?.className?.toLowerCase?.().includes('progress')
+        ) {
+          return Math.round(pct);
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * 1エピソードのカード要素内から、進捗バー・視聴済みバッジ・ボタン文言を総合して既読状態を判定します。
+ */
+function detectWatchedInContainer(container: Element | null): {
+  watched: boolean;
+  progressPercent?: number;
+} {
+  if (!container) return { watched: false };
+
+  // 進捗バーがしきい値（85%）以上であれば既読と判定
+  const progressPercent = extractProgressPercentFromElement(container);
+  if (progressPercent !== undefined && progressPercent >= WATCHED_PERCENT_THRESHOLD) {
+    return { watched: true, progressPercent };
+  }
+
+  // 視聴済みバッジ・aria-label による判定
+  if (
+    container.querySelector(
+      '[data-automation-id*="watched"], [data-testid*="watched"], [aria-label*="視聴済"], [aria-label*="Watched"], [aria-label*="もう一度観る"], [aria-label*="Watch again"]'
+    )
+  ) {
+    return { watched: true, progressPercent: progressPercent ?? 100 };
+  }
+
+  // カード内のボタン・ラベル文言（「もう一度観る」等）による判定
+  const labelNodes = container.querySelectorAll(
+    'button, a, span, div[aria-label], [data-automation-id]'
+  );
+  for (const el of Array.from(labelNodes)) {
+    const aria = el.getAttribute('aria-label') || '';
+    if (aria && WATCHED_TEXT_REGEX.test(aria)) {
+      return { watched: true, progressPercent: progressPercent ?? 100 };
+    }
+    const text = el.textContent?.trim() || '';
+    if (text.length > 0 && text.length <= 40 && WATCHED_TEXT_REGEX.test(text)) {
+      return { watched: true, progressPercent: progressPercent ?? 100 };
+    }
+  }
+
+  return { watched: false, progressPercent };
+}
+
+/**
+ * Prime Video 作品詳細ページの DOM から、エピソード一覧と各話の既読状態を抽出します。
+ */
+export function extractPrimeEpisodesFromDom(doc: Document): PrimeDetectedEpisode[] {
   const selectors = [
     '[data-automation-id^="ep-title"]',
     '[data-testid="episode-title"]',
@@ -90,7 +237,7 @@ export function extractPrimeEpisodesFromDom(
     'ol li h3',
   ];
 
-  const seen = new Map<number, string>();
+  const seen = new Map<number, PrimeDetectedEpisode>();
   let fallbackIndex = 1;
 
   for (const sel of selectors) {
@@ -101,22 +248,82 @@ export function extractPrimeEpisodesFromDom(
       const raw = node.textContent?.trim();
       if (!raw || raw.length > 160) return;
       const parsedNum = parseEpisodeNumberFromText(raw) ?? fallbackIndex++;
-      if (!seen.has(parsedNum)) {
+      const parsedSeason = parseSeasonNumberFromText(raw);
+
+      const container =
+        node.closest(
+          'li[id^="av-ep-episodes"], [data-automation-id^="ep-listitem"], [data-testid="episode-card"], .js-node-episode-container, li, article'
+        ) ?? node.parentElement;
+
+      const watchedInfo = detectWatchedInContainer(container);
+
+      const existing = seen.get(parsedNum);
+      if (!existing) {
         const cleaned = raw
           .replace(/^S\d+\s*E\d+\s*[-–:]?\s*/i, '')
           .replace(/^エピソード\s*\d+\s*[-–:]?\s*/i, '')
           .replace(/^\d+\.\s*/, '')
           .trim();
-        seen.set(parsedNum, cleaned || `第${parsedNum}話`);
+        seen.set(parsedNum, {
+          episodeNumber: parsedNum,
+          seasonNumber: parsedSeason,
+          name: cleaned || `第${parsedNum}話`,
+          watched: watchedInfo.watched,
+          progressPercent: watchedInfo.progressPercent,
+        });
+      } else if (watchedInfo.watched && !existing.watched) {
+        seen.set(parsedNum, {
+          ...existing,
+          watched: true,
+          progressPercent: watchedInfo.progressPercent ?? existing.progressPercent,
+        });
       }
     });
 
     if (seen.size > 0) break;
   }
 
-  return Array.from(seen.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([episodeNumber, name]) => ({ episodeNumber, name }));
+  return Array.from(seen.values()).sort((a, b) => a.episodeNumber - b.episodeNumber);
+}
+
+/**
+ * 映画の詳細ページから、既に視聴済み（「もう一度観る」表示や進捗バー85%以上）かを判定します。
+ */
+export function extractPrimeMovieWatchedFromDom(doc: Document): boolean {
+  const detailArea =
+    doc.querySelector('.av-detail-section, [data-automation-id="detail-header"], main') ??
+    doc.body;
+  if (!detailArea) return false;
+
+  const primaryActions = detailArea.querySelectorAll(
+    'a[data-automation-id*="play"], button[data-automation-id*="play"], [data-testid*="play"], a[href*="/gp/video/detail/"], button'
+  );
+  for (const el of Array.from(primaryActions)) {
+    const text = `${el.textContent || ''} ${el.getAttribute('aria-label') || ''}`.trim();
+    if (text.length <= 80 && WATCHED_TEXT_REGEX.test(text)) {
+      return true;
+    }
+  }
+
+  const progress = extractProgressPercentFromElement(detailArea);
+  return progress !== undefined && progress >= WATCHED_PERCENT_THRESHOLD;
+}
+
+/**
+ * サインイン画面へのリダイレクトやログインフォームの存在から、Amazon 未ログイン状態かを判定します。
+ */
+export function isPrimeLoginRequired(doc: Document, href: string): boolean {
+  try {
+    const url = new URL(href);
+    if (url.pathname.includes('/ap/signin') || url.pathname.includes('/signin')) {
+      return true;
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return Boolean(
+    doc.querySelector('form[name="signIn"], input#ap_email, input#ap_password')
+  );
 }
 
 /**
@@ -139,7 +346,27 @@ export function extractCurrentPlayingEpisodeNumber(doc: Document): number | unde
 }
 
 /**
- * Extracts watch history / My Stuff titles from Prime Video watch-history or watchlist pages.
+ * Prime Video の Web プレイヤーが画面上で再生中（または開いている）場合に作品タイトルを取得します。
+ */
+export function extractActivePlayerTitle(doc: Document): string {
+  const selectors = [
+    '.atvwebplayersdk-title-text',
+    '[data-automation-id="player-title"]',
+    '#dv-web-player h1',
+    '.webPlayerUIContainer h1',
+  ];
+  for (const sel of selectors) {
+    const text = doc.querySelector(sel)?.textContent?.trim();
+    if (text && text.length > 0 && text.length < 180) {
+      return cleanPrimeVideoTitle(text);
+    }
+  }
+  return '';
+}
+
+/**
+ * Prime Video の視聴履歴・マイアイテム・一覧ページ DOM から作品候補（タイトル＋URL）を抽出します。
+ * リンク直下のテキストだけでなく、aria-label / title / 内包する img[alt] / 近傍の見出し要素も探索します。
  */
 export function extractPrimeWatchHistoryFromDom(
   doc: Document,
@@ -148,7 +375,7 @@ export function extractPrimeWatchHistoryFromDom(
   const results = new Map<string, { title: string; url: string }>();
 
   const links = doc.querySelectorAll<HTMLAnchorElement>(
-    'a[href*="/gp/video/detail/"], a[href*="/detail/"], a[href*="/dp/"]'
+    'a[href*="/gp/video/detail/"], a[href*="/gp/video/watch/"], a[href*="/gp/video/offers"], a[href*="/detail/"], a[href*="/dp/"], a[href*="/gp/product/"]'
   );
 
   links.forEach((a) => {
@@ -162,29 +389,53 @@ export function extractPrimeWatchHistoryFromDom(
     }
     if (!isPrimeVideoDetailUrl(fullUrl)) return;
 
+    const imgAlt = a.querySelector('img')?.getAttribute('alt') || '';
+    const nearbyTitle =
+      a
+        .closest('li, article, section, [data-testid], [data-automation-id]')
+        ?.querySelector('h1, h2, h3, h4, [data-automation-id*="title"]')
+        ?.textContent?.trim() || '';
+
     const rawTitle =
       a.getAttribute('aria-label') ||
       a.getAttribute('title') ||
       a.textContent?.trim() ||
+      imgAlt ||
+      nearbyTitle ||
       '';
     const title = cleanPrimeVideoTitle(rawTitle);
     if (!title || title.length < 2 || title.length > 140) return;
-    // Skip generic button texts
-    if (/^(詳細|再生|続きを観る|エピソード|ウォッチリスト|削除)/.test(title)) return;
+    // 汎用的なボタン文言や操作ラベルを除外
+    if (
+      /^(詳細|再生|続きを観る|エピソード|ウォッチリスト|削除|視聴履歴から削除|評価|設定|ログイン|サインイン|Prime Video|もっと見る|すべて表示)/.test(
+        title
+      )
+    ) {
+      return;
+    }
 
-    if (!results.has(fullUrl)) {
+    const existing = results.get(fullUrl);
+    if (!existing) {
+      results.set(fullUrl, { title, url: fullUrl });
+    } else if (title.length > existing.title.length && existing.title.length < 6) {
+      // 短すぎる断片より具体的なタイトルを優先
       results.set(fullUrl, { title, url: fullUrl });
     }
   });
 
-  return Array.from(results.values()).slice(0, 60);
+  return Array.from(results.values()).slice(0, 300);
 }
 
 /**
- * Extracts title, poster, episodes & canonical URL from the live Prime Video DOM.
+ * Prime Video ページ（詳細ページまたは再生プレイヤー表示中）のタイトル・ポスター・話数・既読状態を抽出します。
  */
 export function extractPrimePageInfoFromDom(doc: Document, href: string): PrimePageInfo {
   const isDetail = isPrimeVideoDetailUrl(href);
+  const playerTitle = extractActivePlayerTitle(doc);
+  const hasActivePlayer = Boolean(
+    playerTitle ||
+      doc.querySelector('#dv-web-player video, .webPlayerUIContainer video')
+  );
 
   const selectors = [
     '[data-automation-id="title"]',
@@ -195,17 +446,19 @@ export function extractPrimePageInfoFromDom(doc: Document, href: string): PrimeP
     'h1',
   ];
 
-  let rawTitle = '';
-  for (const sel of selectors) {
-    const el = doc.querySelector(sel);
-    const text = el?.textContent?.trim();
-    if (text && text.length > 0 && text.length < 180) {
-      rawTitle = text;
-      break;
+  let rawTitle = playerTitle;
+  if (!rawTitle && isDetail) {
+    for (const sel of selectors) {
+      const el = doc.querySelector(sel);
+      const text = el?.textContent?.trim();
+      if (text && text.length > 0 && text.length < 180) {
+        rawTitle = text;
+        break;
+      }
     }
   }
 
-  if (!rawTitle) {
+  if (!rawTitle && isDetail) {
     rawTitle = doc.title || '';
   }
 
@@ -215,13 +468,18 @@ export function extractPrimePageInfoFromDom(doc: Document, href: string): PrimeP
     ?.getAttribute('content');
 
   const episodes = isDetail ? extractPrimeEpisodesFromDom(doc) : [];
+  const loginRequired = isPrimeLoginRequired(doc, href);
+  const movieWatched =
+    isDetail && episodes.length === 0 ? extractPrimeMovieWatchedFromDom(doc) : undefined;
 
   return {
     title,
     url: normalizePrimeVideoUrl(href),
     posterUrl: ogImage || undefined,
     episodes: episodes.length > 0 ? episodes : undefined,
-    isPrimeVideoPage: isDetail && title.length > 0,
+    movieWatched,
+    loginRequired: loginRequired || undefined,
+    isPrimeVideoPage: (isDetail || hasActivePlayer) && title.length > 0 && !loginRequired,
     detectedAt: new Date().toISOString(),
   };
 }

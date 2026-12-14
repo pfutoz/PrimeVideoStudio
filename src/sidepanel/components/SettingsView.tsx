@@ -1,20 +1,36 @@
 import { useState } from 'react';
-import { Download, Sparkles, Upload } from 'lucide-react';
-import { exportBackupJson, parseImportBackupJson } from '../../lib/storage';
+import {
+  Check,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Sparkles,
+  Upload,
+} from 'lucide-react';
+import { exportBackupJson, parseImportSnapshotJson } from '../../lib/storage';
+import { generateSyncKey, type SyncSnapshot } from '../../lib/sync/types';
 import type { AppSettings, TrackedItem } from '../../types';
 
 interface SettingsViewProps {
   settings: AppSettings;
   items: TrackedItem[];
+  deviceId: string;
+  spaceId?: string;
+  deletedItems: Record<string, string>;
   onSaveSettings: (settings: AppSettings) => Promise<void>;
-  onImportItems: (items: TrackedItem[]) => Promise<void>;
+  onImportSnapshot: (snapshot: SyncSnapshot) => Promise<void>;
 }
 
 export function SettingsView({
   settings,
   items,
+  deviceId,
+  spaceId,
+  deletedItems,
   onSaveSettings,
-  onImportItems,
+  onImportSnapshot,
 }: SettingsViewProps) {
   const [autoRegisterOnWatch, setAutoRegisterOnWatch] = useState(
     settings.autoRegisterOnWatch
@@ -27,6 +43,14 @@ export function SettingsView({
   );
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(settings.autoSyncEnabled);
   const [syncIntervalHours, setSyncIntervalHours] = useState(settings.syncIntervalHours);
+  const [autoCrawlWatchedEnabled, setAutoCrawlWatchedEnabled] = useState(
+    settings.autoCrawlWatchedEnabled
+  );
+  const [crawlIntervalHours, setCrawlIntervalHours] = useState(settings.crawlIntervalHours);
+  const [syncKey, setSyncKey] = useState(settings.syncKey);
+  const [syncToken, setSyncToken] = useState(settings.syncToken);
+  const [showToken, setShowToken] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
   const handleSave = async (e: React.FormEvent) => {
@@ -38,11 +62,39 @@ export function SettingsView({
       autoMarkWatchedOnPlayback,
       autoSyncEnabled,
       syncIntervalHours,
+      autoCrawlWatchedEnabled,
+      crawlIntervalHours,
+      syncKey: syncKey.trim(),
+      syncToken: syncToken.trim(),
     });
   };
 
+  /** 新しいランダム同期キー（PVS-XXXX-XXXX-XXXX）を発行して入力欄へ反映 */
+  const handleGenerateKey = () => {
+    setSyncKey(generateSyncKey());
+  };
+
+  /** 同期キーをクリップボードへコピー（別ブラウザ・別PCへの貼り付け用） */
+  const handleCopyKey = async () => {
+    if (!syncKey.trim()) return;
+    try {
+      await navigator.clipboard.writeText(syncKey.trim());
+      setCopiedKey(true);
+      setTimeout(() => setCopiedKey(false), 2000);
+    } catch {
+      // クリップボード権限エラー時は無視
+    }
+  };
+
+  /** 現在の作品一覧・削除トゥームストーンを v3 スナップショット JSON としてエクスポート */
   const handleExport = () => {
-    const json = exportBackupJson({ items, settings });
+    const json = exportBackupJson({
+      items,
+      settings,
+      deviceId,
+      deletedItems,
+      syncMeta: { spaceId },
+    });
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -52,14 +104,15 @@ export function SettingsView({
     URL.revokeObjectURL(url);
   };
 
+  /** バックアップ JSON を読み込み、同期マージエンジン経由で既存データと安全に統合 */
   const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     setImportError(null);
     const file = e.target.files?.[0];
     if (!file) return;
     try {
       const text = await file.text();
-      const parsed = parseImportBackupJson(text);
-      await onImportItems(parsed);
+      const snapshot = parseImportSnapshotJson(text);
+      await onImportSnapshot(snapshot);
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'インポートに失敗しました。');
     } finally {
@@ -152,6 +205,134 @@ export function SettingsView({
           </div>
         </section>
 
+        {/* Prime Video Watched Crawl Schedule */}
+        <section className="rounded-xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3">
+          <h2 className="text-xs font-bold text-white">既読情報の自動クロール（ミニ画面）</h2>
+          <p className="text-[11px] text-slate-400">
+            お気に入り作品の Prime Video ページをミニ画面で巡回し、視聴済み（既読）状態を自動で取り込みます。
+          </p>
+
+          <label className="flex items-center justify-between cursor-pointer">
+            <span className="text-xs text-slate-200">定期的に既読クロールを自動実行する</span>
+            <input
+              type="checkbox"
+              checked={autoCrawlWatchedEnabled}
+              onChange={(e) => setAutoCrawlWatchedEnabled(e.target.checked)}
+              className="w-4 h-4 accent-sky-500"
+            />
+          </label>
+
+          {autoCrawlWatchedEnabled && (
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">自動クロール間隔</label>
+              <select
+                value={crawlIntervalHours}
+                onChange={(e) => setCrawlIntervalHours(Number(e.target.value))}
+                className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-slate-100"
+              >
+                <option value={6}>6時間ごと</option>
+                <option value={12}>12時間ごと（推奨）</option>
+                <option value={24}>24時間ごと</option>
+              </select>
+            </div>
+          )}
+        </section>
+
+        {/* Cross-Browser / Multi-PC Sync Foundation */}
+        <section className="rounded-xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-sky-400" />
+              <h2 className="text-xs font-bold text-white">複数ブラウザ・PC 同期基盤</h2>
+            </div>
+            <span className="px-2 py-0.5 rounded-full bg-slate-800 text-[10px] text-sky-300 border border-slate-700">
+              基盤準備済み
+            </span>
+          </div>
+
+          <p className="text-[11px] text-slate-400 leading-relaxed">
+            Chrome / Edge / Brave や別 PC を横断して同じデータをマージするための同期キー・トークン方式の基盤です。同じ同期キーを各ブラウザに設定することで同一同期空間として識別されます。
+          </p>
+
+          <div className="space-y-1.5">
+            <label className="block text-[11px] text-slate-400">
+              同期キー（Sync Key）
+            </label>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={syncKey}
+                onChange={(e) => setSyncKey(e.target.value)}
+                placeholder="PVS-XXXX-XXXX-XXXX"
+                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                onClick={handleGenerateKey}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-sky-300 border border-slate-700 shrink-0 cursor-pointer"
+              >
+                新規発行
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyKey()}
+                disabled={!syncKey.trim()}
+                title="同期キーをコピー"
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 disabled:opacity-40 shrink-0 cursor-pointer"
+              >
+                {copiedKey ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="block text-[11px] text-slate-400">
+              認証トークン（将来のクラウド同期アダプター用・任意）
+            </label>
+            <div className="flex gap-1.5">
+              <input
+                type={showToken ? 'text' : 'password'}
+                value={syncToken}
+                onChange={(e) => setSyncToken(e.target.value)}
+                placeholder="同期先プロバイダーのトークン"
+                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowToken((prev) => !prev)}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 shrink-0 cursor-pointer"
+                title={showToken ? '隠す' : '表示'}
+              >
+                {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+              </button>
+            </div>
+          </div>
+
+          <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-2.5 py-2 space-y-1 text-[10px] font-mono text-slate-400">
+            <div className="flex justify-between gap-2">
+              <span>バージョン:</span>
+              <span className="text-emerald-300">
+                v
+                {typeof chrome !== 'undefined' && chrome.runtime?.getManifest
+                  ? chrome.runtime.getManifest().version
+                  : '1.2.0'}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span>端末 ID:</span>
+              <span className="text-slate-200 truncate">{deviceId || '生成中...'}</span>
+            </div>
+            <div className="flex justify-between gap-2">
+              <span>同期空間 ID:</span>
+              <span className="text-sky-300 truncate">{spaceId || '未設定（同期キー保存で生成）'}</span>
+            </div>
+          </div>
+        </section>
+
         <button
           type="submit"
           className="w-full py-2.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-bold transition cursor-pointer"
@@ -162,9 +343,9 @@ export function SettingsView({
 
       {/* Backup & Restore */}
       <section className="rounded-xl bg-slate-900/90 border border-slate-800 p-3.5 space-y-3">
-        <h2 className="text-xs font-bold text-white">バックアップと復元</h2>
+        <h2 className="text-xs font-bold text-white">バックアップとクロスデバイスマージ</h2>
         <p className="text-[11px] text-slate-400">
-          登録作品（{items.length}件）と既読履歴を JSON ファイルで保存・復元できます。データはすべてお使いのブラウザ内のみに保存されます。
+          登録作品（{items.length}件）と既読履歴をスナップショット JSON で保存・復元できます。インポート時は同期マージエンジンにより別端末の既読を失わずに統合します。
         </p>
 
         <div className="grid grid-cols-2 gap-2">
