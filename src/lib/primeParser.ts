@@ -393,14 +393,71 @@ export function extractActivePlayerTitle(doc: Document): string {
 }
 
 /**
- * Prime Video の視聴履歴・マイアイテム・一覧ページ DOM から作品候補（タイトル＋URL）を抽出します。
- * リンク直下のテキストだけでなく、aria-label / title / 内包する img[alt] / 近傍の見出し要素も探索します。
+ * img 要素から有効なサムネイル画像 URL を抽出します（src / data-src / srcset / data-a-dynamic-image 対応）。
+ * 1px 透過ピクセルや SVG などのプレースホルダは除外します。
+ */
+export function extractImageUrlFromElement(
+  img: Element | null | undefined,
+  origin: string
+): string | undefined {
+  if (!img) return undefined;
+
+  const candidates: string[] = [];
+  const dataSrc = img.getAttribute('data-src')?.trim();
+  const src = img.getAttribute('src')?.trim();
+  const srcset = img.getAttribute('srcset')?.trim();
+  const dynamicImg = img.getAttribute('data-a-dynamic-image')?.trim();
+
+  if (dataSrc) candidates.push(dataSrc);
+  if (src) candidates.push(src);
+  if (srcset) {
+    const first = srcset.split(',')[0]?.trim().split(/\s+/)[0];
+    if (first) candidates.push(first);
+  }
+  if (dynamicImg && dynamicImg.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(dynamicImg) as Record<string, unknown>;
+      const firstKey = Object.keys(parsed)[0];
+      if (firstKey) candidates.push(firstKey);
+    } catch {
+      // ignore invalid JSON
+    }
+  }
+
+  for (const raw of candidates) {
+    if (!raw || raw.startsWith('data:')) continue;
+    const lower = raw.toLowerCase();
+    if (
+      lower.includes('transparent-pixel') ||
+      lower.includes('grey-pixel') ||
+      lower.includes('spinner') ||
+      lower.endsWith('.svg')
+    ) {
+      continue;
+    }
+    try {
+      const resolved = new URL(raw, origin).toString();
+      if (resolved.startsWith('http://') || resolved.startsWith('https://')) {
+        return resolved;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Prime Video の視聴履歴・マイアイテム・一覧ページ DOM から作品候補（タイトル＋URL＋サムネイル）を抽出します。
+ * リンク直下のテキストだけでなく、aria-label / title / 内包する img[alt] / 近傍の見出し・画像要素も探索し、
+ * 同一URLの画像リンクとテキストリンクに分かれている場合も自動でマージします。
  */
 export function extractPrimeWatchHistoryFromDom(
   doc: Document,
   origin: string
-): Array<{ title: string; url: string }> {
-  const results = new Map<string, { title: string; url: string }>();
+): Array<{ title: string; url: string; posterUrl?: string }> {
+  const results = new Map<string, { title: string; url: string; posterUrl?: string }>();
+  const postersByUrl = new Map<string, string>();
 
   const links = doc.querySelectorAll<HTMLAnchorElement>(
     'a[href*="/gp/video/detail/"], a[href*="/gp/video/watch/"], a[href*="/gp/video/offers"], a[href*="/detail/"], a[href*="/dp/"], a[href*="/gp/product/"]'
@@ -417,10 +474,20 @@ export function extractPrimeWatchHistoryFromDom(
     }
     if (!isPrimeVideoDetailUrl(fullUrl)) return;
 
-    const imgAlt = a.querySelector('img')?.getAttribute('alt') || '';
+    const container = a.closest('li, article, section, [data-testid], [data-automation-id]');
+    const directImg = a.querySelector('img');
+    const containerImg = container?.querySelector('img');
+    const posterUrl =
+      extractImageUrlFromElement(directImg, origin) ??
+      extractImageUrlFromElement(containerImg, origin);
+
+    if (posterUrl && !postersByUrl.has(fullUrl)) {
+      postersByUrl.set(fullUrl, posterUrl);
+    }
+
+    const imgAlt = directImg?.getAttribute('alt') || '';
     const nearbyTitle =
-      a
-        .closest('li, article, section, [data-testid], [data-automation-id]')
+      container
         ?.querySelector('h1, h2, h3, h4, [data-automation-id*="title"]')
         ?.textContent?.trim() || '';
 
@@ -443,15 +510,35 @@ export function extractPrimeWatchHistoryFromDom(
     }
 
     const existing = results.get(fullUrl);
+    const resolvedPoster = posterUrl ?? postersByUrl.get(fullUrl);
     if (!existing) {
-      results.set(fullUrl, { title, url: fullUrl });
-    } else if (title.length > existing.title.length && existing.title.length < 6) {
-      // 短すぎる断片より具体的なタイトルを優先
-      results.set(fullUrl, { title, url: fullUrl });
+      results.set(fullUrl, {
+        title,
+        url: fullUrl,
+        ...(resolvedPoster ? { posterUrl: resolvedPoster } : {}),
+      });
+    } else {
+      const nextTitle =
+        title.length > existing.title.length && existing.title.length < 6
+          ? title
+          : existing.title;
+      const nextPoster = existing.posterUrl ?? resolvedPoster;
+      results.set(fullUrl, {
+        title: nextTitle,
+        url: fullUrl,
+        ...(nextPoster ? { posterUrl: nextPoster } : {}),
+      });
     }
   });
 
-  return Array.from(results.values()).slice(0, 300);
+  // 画像リンクがテキストリンクより後に現れた場合にもサムネイルを補完する
+  return Array.from(results.values())
+    .map((entry) => {
+      if (entry.posterUrl) return entry;
+      const fallbackPoster = postersByUrl.get(entry.url);
+      return fallbackPoster ? { ...entry, posterUrl: fallbackPoster } : entry;
+    })
+    .slice(0, 300);
 }
 
 /**

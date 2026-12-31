@@ -126,19 +126,38 @@ describe('primeParser', () => {
     ).toBe(true);
   });
 
-  it('extracts watch history candidates using img alt and product links', () => {
+  it('extracts watch history candidates using img alt, thumbnail src, and split links', () => {
     const imgOnlyAnchor = createMockElement({
       attrs: { href: '/gp/product/B0CV111111/ref=atv_hist' },
       children: {
-        img: [createMockElement({ attrs: { alt: '葬送のフリーレン（字幕版）' } })],
+        img: [
+          createMockElement({
+            attrs: {
+              alt: '葬送のフリーレン（字幕版）',
+              src: 'https://m.media-amazon.com/images/I/frieren.jpg',
+            },
+          }),
+        ],
       },
     });
     const textAnchor = createMockElement({
       attrs: { href: '/gp/video/detail/B0CV222222' },
       textContent: '薬屋のひとりごと',
     });
+    const separateImgAnchor = createMockElement({
+      attrs: { href: '/gp/video/detail/B0CV222222/ref=atv_img' },
+      children: {
+        img: [
+          createMockElement({
+            attrs: {
+              'data-src': 'https://m.media-amazon.com/images/I/kusuriya.jpg',
+            },
+          }),
+        ],
+      },
+    });
     const mockDoc = {
-      querySelectorAll: () => [imgOnlyAnchor, textAnchor],
+      querySelectorAll: () => [imgOnlyAnchor, textAnchor, separateImgAnchor],
     } as unknown as Document;
 
     const entries = extractPrimeWatchHistoryFromDom(mockDoc, 'https://www.amazon.co.jp');
@@ -146,10 +165,12 @@ describe('primeParser', () => {
     expect(entries[0]).toEqual({
       title: '葬送のフリーレン',
       url: 'https://www.amazon.co.jp/gp/product/B0CV111111',
+      posterUrl: 'https://m.media-amazon.com/images/I/frieren.jpg',
     });
     expect(entries[1]).toEqual({
       title: '薬屋のひとりごと',
       url: 'https://www.amazon.co.jp/gp/video/detail/B0CV222222',
+      posterUrl: 'https://m.media-amazon.com/images/I/kusuriya.jpg',
     });
   });
 

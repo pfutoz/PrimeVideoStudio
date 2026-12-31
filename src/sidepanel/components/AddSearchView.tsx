@@ -56,7 +56,7 @@ export function AddSearchView({
 
   // Prime Video History Page import
   const [tabHistoryEntries, setTabHistoryEntries] = useState<
-    Array<{ title: string; url: string }>
+    Array<{ title: string; url: string; posterUrl?: string }>
   >([]);
   const [onlyUnregistered, setOnlyUnregistered] = useState(false);
   const [scanningTab, setScanningTab] = useState(false);
@@ -110,6 +110,40 @@ export function AddSearchView({
   );
 
   /**
+   * 履歴画面から取得したサムネイルを、既にマイリスト登録済みで画像未設定の作品へ自動補完します。
+   */
+  const backfillMissingPosters = useCallback(
+    async (entries: Array<{ title: string; url: string; posterUrl?: string }>): Promise<number> => {
+      let updatedCount = 0;
+      const updatedIds = new Set<string>();
+      for (const entry of entries) {
+        if (!entry.posterUrl) continue;
+        const normUrl = normalizePrimeVideoUrl(entry.url);
+        const targetAsin = extractPrimeVideoId(entry.url);
+        const normTitle = normalizeTitleForMatch(entry.title);
+
+        const match = items.find((i) => {
+          if (updatedIds.has(i.id) || i.posterUrl) return false;
+          if (i.primeVideoUrl && normalizePrimeVideoUrl(i.primeVideoUrl) === normUrl) return true;
+          if (targetAsin && i.primeVideoUrl && extractPrimeVideoId(i.primeVideoUrl) === targetAsin) {
+            return true;
+          }
+          const itemTitle = normalizeTitleForMatch(i.title);
+          return Boolean(normTitle && itemTitle === normTitle);
+        });
+
+        if (match) {
+          updatedIds.add(match.id);
+          await onAddItem({ ...match, posterUrl: entry.posterUrl });
+          updatedCount += 1;
+        }
+      }
+      return updatedCount;
+    },
+    [items, onAddItem]
+  );
+
+  /**
    * 現在アクティブなタブから「視聴中の作品」および「視聴履歴／一覧ページの追加候補」を自動検出します。
    */
   const detectActiveTabCandidates = useCallback(async () => {
@@ -130,22 +164,25 @@ export function AddSearchView({
       // 2. 視聴履歴・マイアイテム・ストアフロントを開いている場合は作品候補を自動スキャン
       if (tab.url && isPrimeVideoListOrHistoryUrl(tab.url)) {
         const histResp = await sendToPrimeTab<{
-          entries?: Array<{ title: string; url: string }>;
+          entries?: Array<{ title: string; url: string; posterUrl?: string }>;
         }>(tab, {
           type: 'GET_PRIME_HISTORY_FROM_TAB',
         });
         const found = histResp?.entries ?? [];
         if (found.length > 0) {
           setTabHistoryEntries(found);
+          const backfilled = await backfillMissingPosters(found);
           setScanMessage(
-            `開いているページから ${found.length} 件の追加候補を自動検出しました！`
+            backfilled > 0
+              ? `開いているページから ${found.length} 件を検出（既存 ${backfilled} 件のサムネイルを補完）`
+              : `開いているページから ${found.length} 件の追加候補を自動検出しました！`
           );
         }
       }
     } catch {
       // Prime Video 以外のタブでは無視
     }
-  }, [sendToPrimeTab]);
+  }, [sendToPrimeTab, backfillMissingPosters]);
 
   useEffect(() => {
     if (pendingQuickAdd) {
@@ -232,7 +269,9 @@ export function AddSearchView({
         setActivePage(pageResp);
       }
 
-      const resp = await sendToPrimeTab<{ entries?: Array<{ title: string; url: string }> }>(
+      const resp = await sendToPrimeTab<{
+        entries?: Array<{ title: string; url: string; posterUrl?: string }>;
+      }>(
         tab,
         {
           type: 'GET_PRIME_HISTORY_FROM_TAB',
@@ -256,8 +295,11 @@ export function AddSearchView({
         );
       } else {
         const unregisteredCount = found.filter((e) => !isAlreadyTracked(e.url, e.title)).length;
+        const backfilled = await backfillMissingPosters(found);
         setScanMessage(
-          `スクロールして ${found.length} 件読み取りました（未登録 ${unregisteredCount} 件）。`
+          backfilled > 0
+            ? `スクロールして ${found.length} 件読み取りました（未登録 ${unregisteredCount} 件 / 既存 ${backfilled} 件のサムネイルを補完）。`
+            : `スクロールして ${found.length} 件読み取りました（未登録 ${unregisteredCount} 件）。`
         );
       }
     } catch {
@@ -515,7 +557,20 @@ export function AddSearchView({
                             key={entry.url}
                             className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-950/80 border border-slate-800"
                           >
-                            <span className="text-xs text-slate-200 truncate">{entry.title}</span>
+                            <div className="flex items-center gap-2 min-w-0">
+                              <div className="w-11 h-7 rounded overflow-hidden bg-slate-800 shrink-0 flex items-center justify-center">
+                                {entry.posterUrl ? (
+                                  <img
+                                    src={entry.posterUrl}
+                                    alt={entry.title}
+                                    className="w-full h-full object-cover"
+                                  />
+                                ) : (
+                                  <Film className="w-3.5 h-3.5 text-slate-600" />
+                                )}
+                              </div>
+                              <span className="text-xs text-slate-200 truncate">{entry.title}</span>
+                            </div>
                             {existing ? (
                               <button
                                 type="button"
@@ -532,6 +587,7 @@ export function AddSearchView({
                                     createItemFromPrimePage({
                                       title: entry.title,
                                       url: entry.url,
+                                      posterUrl: entry.posterUrl,
                                     })
                                   )
                                 }

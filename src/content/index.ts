@@ -290,7 +290,7 @@ async function detectIfCrawlTab(): Promise<void> {
  */
 async function collectPrimeHistoryWithAutoScroll(
   maxSteps: number = 8
-): Promise<Array<{ title: string; url: string }>> {
+): Promise<Array<{ title: string; url: string; posterUrl?: string }>> {
   const originalY = window.scrollY;
   let lastCount = extractPrimeWatchHistoryFromDom(document, window.location.origin).length;
   let stagnantSteps = 0;

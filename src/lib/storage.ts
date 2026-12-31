@@ -151,6 +151,25 @@ export async function deleteItem(itemId: string): Promise<TrackedItem[]> {
 }
 
 /**
+ * 登録されているすべての作品を一括削除し、各作品のトゥームストーン（削除日時）を記録します。
+ * 設定・端末ID・視聴履歴などは維持します。
+ */
+export async function deleteAllItems(): Promise<number> {
+  const store = await loadStorage();
+  const deletedCount = store.items.length;
+  if (deletedCount === 0) {
+    return 0;
+  }
+  const nowIso = new Date().toISOString();
+  const nextDeleted = { ...store.deletedItems };
+  for (const item of store.items) {
+    nextDeleted[item.id] = nowIso;
+  }
+  await saveStorage({ ...store, items: [], deletedItems: nextDeleted });
+  return deletedCount;
+}
+
+/**
  * 設定を保存します。同期キーが設定されている場合は対応する同期空間ID（spaceId）も同時に再計算して保存します。
  */
 export async function saveSettings(settings: AppSettings): Promise<void> {

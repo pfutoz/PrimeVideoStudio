@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
   Download,
@@ -7,6 +8,7 @@ import {
   EyeOff,
   KeyRound,
   Sparkles,
+  Trash2,
   Upload,
 } from 'lucide-react';
 import { exportBackupJson, parseImportSnapshotJson } from '../../lib/storage';
@@ -19,8 +21,10 @@ interface SettingsViewProps {
   deviceId: string;
   spaceId?: string;
   deletedItems: Record<string, string>;
+  crawling?: boolean;
   onSaveSettings: (settings: AppSettings) => Promise<void>;
   onImportSnapshot: (snapshot: SyncSnapshot) => Promise<void>;
+  onDeleteAllItems: () => Promise<void>;
 }
 
 export function SettingsView({
@@ -29,8 +33,10 @@ export function SettingsView({
   deviceId,
   spaceId,
   deletedItems,
+  crawling = false,
   onSaveSettings,
   onImportSnapshot,
+  onDeleteAllItems,
 }: SettingsViewProps) {
   const [autoRegisterOnWatch, setAutoRegisterOnWatch] = useState(
     settings.autoRegisterOnWatch
@@ -52,6 +58,19 @@ export function SettingsView({
   const [showToken, setShowToken] = useState(false);
   const [copiedKey, setCopiedKey] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [deletingAll, setDeletingAll] = useState(false);
+
+  const handleConfirmDeleteAll = async () => {
+    if (deletingAll || items.length === 0) return;
+    setDeletingAll(true);
+    try {
+      await onDeleteAllItems();
+      setConfirmDeleteAll(false);
+    } finally {
+      setDeletingAll(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -371,6 +390,61 @@ export function SettingsView({
         </div>
 
         {importError && <p className="text-[11px] text-rose-400">{importError}</p>}
+      </section>
+
+      {/* Bulk Delete Registered Items */}
+      <section className="rounded-xl bg-slate-900/90 border border-rose-900/50 p-3.5 space-y-3">
+        <div className="flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-rose-400" />
+          <h2 className="text-xs font-bold text-rose-200">登録番組の一括削除</h2>
+        </div>
+
+        <p className="text-[11px] text-slate-400 leading-relaxed">
+          マイリストに登録されているすべての番組（{items.length}件）と既読状態を一括削除します。設定や同期キーは保持されます。必要に応じて事前に上の「エクスポート」でバックアップを保存してください。
+        </p>
+
+        {confirmDeleteAll && items.length > 0 ? (
+          <div className="rounded-lg bg-rose-950/60 border border-rose-800/70 p-3 space-y-2.5">
+            <p className="text-[11px] font-medium text-rose-200 leading-relaxed">
+              本当に登録されている全 {items.length} 件の番組を削除しますか？この操作は取り消せません。
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteAll(false)}
+                disabled={deletingAll}
+                className="py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 disabled:opacity-50 cursor-pointer"
+              >
+                キャンセル
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDeleteAll()}
+                disabled={deletingAll || crawling}
+                className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold disabled:opacity-50 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{deletingAll ? '削除中...' : 'すべて削除する'}</span>
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => setConfirmDeleteAll(true)}
+            disabled={items.length === 0 || crawling}
+            className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-rose-950/80 hover:bg-rose-900/90 text-rose-200 text-xs font-semibold border border-rose-800/70 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>
+              {crawling
+                ? '既読クロール実行中は削除できません'
+                : items.length > 0
+                  ? `登録番組をすべて削除（${items.length}件）`
+                  : '登録されている番組はありません'}
+            </span>
+          </button>
+        )}
       </section>
     </div>
   );

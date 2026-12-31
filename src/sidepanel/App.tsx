@@ -6,6 +6,7 @@ import {
   DEFAULT_SETTINGS,
   INITIAL_CRAWL_STATE,
   clearWatchHistory,
+  deleteAllItems,
   deleteItem,
   importSnapshotMerged,
   loadStorage,
@@ -191,6 +192,15 @@ export default function App() {
     showToast('マイリストから削除しました');
   };
 
+  const handleDeleteAllItems = async () => {
+    const deletedCount = await deleteAllItems();
+    setSelectedItemId(null);
+    await refreshFromStorage();
+    if (deletedCount > 0) {
+      showToast(`登録されている番組（${deletedCount}件）をすべて削除しました`);
+    }
+  };
+
   const handleSaveSettings = async (nextSettings: AppSettings) => {
     await saveSettings(nextSettings);
     setSettings(nextSettings);
@@ -338,6 +348,7 @@ export default function App() {
             deviceId={deviceId}
             spaceId={spaceId}
             deletedItems={deletedItems}
+            crawling={crawlState.status === 'running'}
             onSaveSettings={handleSaveSettings}
             onImportSnapshot={async (snapshot: SyncSnapshot) => {
               const result = await importSnapshotMerged(snapshot);
@@ -346,6 +357,7 @@ export default function App() {
                 `同期マージ完了（追加 ${result.addedFromRemote}件 / 更新 ${result.updatedFromRemote}件）`
               );
             }}
+            onDeleteAllItems={handleDeleteAllItems}
           />
         )}
       </main>
