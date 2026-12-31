@@ -177,4 +177,4 @@ npm run build
 ```
 
 ### Chrome 拡張機能開発ナレッジ
-- 本プロジェクトの実装知見（Manifest V3 アーキテクチャ、Vite マルチビルド、Service Worker ライフサイクル、Content Script の SPA 対応、ストレージ同期設計、テスト・デバッグ手順など）を [docs/chrome-extension-guide.md](docs/chrome-extension-guide.md) にまとめています。
+- 本プロジェクトの実装知見（Manifest V3 アーキテクチャ、CSP・リモートコード制約、Vite マルチビルド、Service Worker ライフサイクルと外部 API 連携、Content Script の `MAIN` World / SPA 対策、ストレージ競合制御・同期設計、テスト・デバッグ手順、Chrome Web Store 申請・審査対策など）を [docs/chrome-extension-guide.md](docs/chrome-extension-guide.md) にまとめています。
