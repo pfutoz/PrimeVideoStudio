@@ -175,3 +175,6 @@ npm test
 # Chrome 拡張機能の本番ビルド（dist/ に出力）
 npm run build
 ```
+
+### Chrome 拡張機能開発ナレッジ
+- 本プロジェクトの実装知見（Manifest V3 アーキテクチャ、Vite マルチビルド、Service Worker ライフサイクル、Content Script の SPA 対応、ストレージ同期設計、テスト・デバッグ手順など）を [docs/chrome-extension-guide.md](docs/chrome-extension-guide.md) にまとめています。
